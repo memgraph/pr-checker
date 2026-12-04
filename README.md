@@ -11,7 +11,8 @@ It runs two checks:
    - a milestone (`require-milestone`).
 2. **Release note.** A PR comment must contain the PR template's `### Documentation checklist`
    section, with a filled-in sub-bullet under `- [ ] Write a release note`. Only comments by
-   the PR author, or by a repo owner, member or collaborator, count. PRs with the
+   the PR author, or by someone with write access to the repo, count: a repo owner, member or
+   collaborator, or anyone with write, maintain or admin access through a team or the org. PRs with the
    `skip-release-note-label` label (default `docs-not-needed`) skip this check.
 
    If `openai-api-key` is set, the note is also sent to an LLM for a quality check:
