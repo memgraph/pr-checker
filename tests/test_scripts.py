@@ -246,6 +246,7 @@ class CheckChangelogTest(EventTestCase):
             ("GET", pr["comments_url"]): comments,
             ("POST", pr["comments_url"]): {},
             ("PATCH", f"{API}/repos/{REPO}/issues/comments/"): {},
+            ("GET", f"{API}/repos/{REPO}/collaborators/"): {"permission": "read"},
         }
         if openai is not None:
             routes[("POST", "https://api.openai.com/")] = openai
@@ -283,6 +284,53 @@ class CheckChangelogTest(EventTestCase):
     def test_accepts_note_from_member(self):
         member = make_comment(TEMPLATE.format(note=NOTE), login="bob", association="MEMBER")
         self.assertEqual(self.run_main([member]), 0)
+
+    def run_with_permission(self, comments, answer, login="ignition"):
+        pr = make_pr()
+        self.api = FakeAPI({
+            ("GET", f"{API}/repos/{REPO}/pulls/1"): pr,
+            ("GET", pr["comments_url"]): comments,
+            ("GET", f"{API}/repos/{REPO}/collaborators/{login}/permission"): answer,
+        })
+        return self.run_script(check_changelog, {"pull_request": pr}, self.api)
+
+    def permission_calls(self):
+        return [u for _, u, _ in self.api.calls if "/collaborators/" in u]
+
+    def test_accepts_note_from_commenter_with_write_access(self):
+        # A private org member with access through a team reads as CONTRIBUTOR to github.token.
+        for permission in ("write", "admin"):
+            with self.subTest(permission):
+                comment = make_comment(TEMPLATE.format(note=NOTE), login="ignition")
+                self.assertEqual(self.run_with_permission([comment], {"permission": permission}), 0)
+
+    def test_ignores_note_from_commenter_with_read_access(self):
+        comment = make_comment(TEMPLATE.format(note=NOTE), login="ignition")
+        self.assertEqual(self.run_with_permission([comment], {"permission": "read"}), 1)
+        self.assertIn("@ignition", self.output)
+
+    def test_unknown_user_is_not_trusted(self):
+        comment = make_comment(TEMPLATE.format(note=NOTE), login="ignition")
+        not_found = urllib.error.HTTPError("u", 404, "Not Found", {}, None)
+        self.assertEqual(self.run_with_permission([comment], not_found), 1)
+        self.assertNotIn("::warning::", self.output)
+
+    def test_refused_permission_lookup_warns_once_and_stops(self):
+        comments = [make_comment(TEMPLATE.format(note=NOTE), login="ignition", comment_id=i) for i in (1, 2)]
+        forbidden = urllib.error.HTTPError("u", 403, "Forbidden", {}, None)
+        self.assertEqual(self.run_with_permission(comments, forbidden), 1)
+        self.assertEqual(self.output.count("Could not check @ignition's permission"), 1)
+        self.assertEqual(len(self.permission_calls()), 1)
+
+    def test_permission_is_looked_up_once_per_user(self):
+        comments = [make_comment(TEMPLATE.format(note=NOTE), login="ignition", comment_id=i) for i in (1, 2)]
+        self.assertEqual(self.run_with_permission(comments, {"permission": "read"}), 1)
+        self.assertEqual(len(self.permission_calls()), 1)
+
+    def test_no_permission_lookup_for_trusted_commenter(self):
+        member = make_comment(TEMPLATE.format(note=NOTE), login="bob", association="MEMBER")
+        self.assertEqual(self.run_with_permission([member], AssertionError("not called")), 0)
+        self.assertEqual(self.permission_calls(), [])
 
     def test_fails_when_only_untrusted_note(self):
         self.assertEqual(self.run_main([make_comment(TEMPLATE.format(note=NOTE), login="mallory")]), 1)

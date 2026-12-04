@@ -5,7 +5,8 @@ Skipped when the PR has the label named by SKIP_RELEASE_NOTE_LABEL. Otherwise,
 searches PR issue comments for the template (anchored on the
 `### Documentation checklist` heading) and requires at least one sub-bullet
 under `Write a release note` that is non-empty and not the unfilled placeholder.
-Only comments by the PR author, or by a repo owner, member or collaborator, count.
+Only comments by the PR author, by a repo owner, member or collaborator, or by
+someone with write access to the repo (directly or through a team), count.
 
 If `OPENAI_API_KEY` is set, the extracted note is then sent to an LLM for
 a quality / format check. The model returns one of:
@@ -19,6 +20,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 import urllib.request
 
 from _common import API_ERRORS, find_release_note, github_request, load_pull_request, paginate
@@ -27,6 +29,7 @@ DEFAULT_SKIP_LABEL = "docs-not-needed"
 ADVISORY_MARKER = "<!-- pr-checker:changelog-advisory -->"
 DEFAULT_MODEL = "gpt-5-mini"
 TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+TRUSTED_PERMISSIONS = {"admin", "write"}  # "maintain" is reported as "write"
 
 SYSTEM_PROMPT = """\
 You review release notes for the {repo} repository.
@@ -86,22 +89,54 @@ def fetch_comments(pr: dict, token: str) -> list[dict]:
     ]
 
 
-def is_trusted(comment: dict, pr: dict) -> bool:
+class PermissionChecker:
+    """Answers whether a user can write to the repo, however they got that access.
+
+    `author_association` misses a private org member (`github.token` can't see the
+    membership) and anyone with access through a team, so ask for the permission itself.
+    """
+
+    def __init__(self, repo_url: str | None, token: str):
+        self.repo_url = repo_url
+        self.token = token
+        self.cache: dict[str, bool] = {}
+        self.failed = False
+
+    def can_write(self, login: str | None) -> bool:
+        if not (login and self.repo_url) or self.failed:
+            return False
+        if login not in self.cache:
+            url = f"{self.repo_url}/collaborators/{urllib.parse.quote(login, safe='')}/permission"
+            try:
+                with github_request(url, self.token) as resp:
+                    self.cache[login] = json.loads(resp.read()).get("permission") in TRUSTED_PERMISSIONS
+            except API_ERRORS as exc:
+                # A 404 means no access; anything else may mean the token can't ask, so stop asking.
+                if getattr(exc, "code", None) != 404:
+                    self.failed = True
+                    print(f"::warning::Could not check @{login}'s permission on the repo ({exc!r}).")
+                self.cache[login] = False
+        return self.cache[login]
+
+
+def is_trusted(comment: dict, pr: dict, permissions: PermissionChecker | None = None) -> bool:
     author = (pr.get("user") or {}).get("login")
-    return (author is not None and comment["login"] == author) or comment["association"] in TRUSTED_ASSOCIATIONS
+    if (author is not None and comment["login"] == author) or comment["association"] in TRUSTED_ASSOCIATIONS:
+        return True
+    return permissions is not None and not comment["is_bot"] and permissions.can_write(comment["login"])
 
 
-def find_note(comments: list[dict], pr: dict) -> str | None:
+def find_note(comments: list[dict], pr: dict, permissions: PermissionChecker | None = None) -> str | None:
     for comment in comments:
         note = find_release_note(comment["body"])
         if not note:
             continue
-        if is_trusted(comment, pr):
+        if is_trusted(comment, pr, permissions):
             return note
         author = f"@{comment['login']}" if comment["login"] else "a deleted user"
         print(
-            f"::notice::Ignoring the release note in a comment by {author}: "
-            "only the PR author or a repo owner, member or collaborator can supply it."
+            f"::notice::Ignoring the release note in a comment by {author}: only the PR author or "
+            "someone with write access to the repo can supply it."
         )
     return None
 
@@ -256,7 +291,7 @@ def main() -> int:
         return 1
     advisory = find_advisory(comments)
 
-    note = find_note(comments, pr)
+    note = find_note(comments, pr, PermissionChecker(pr.get("base", {}).get("repo", {}).get("url"), token))
     if not note:
         hint = f" (or add the '{label}' label if no note is required)" if label else ""
         print(
